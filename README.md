@@ -171,6 +171,4 @@ FRONTEND_URL=http://localhost:5173
 
 **Built with ❤️ using FastAPI · React · AWS S3 · PostgreSQL**
 
-[![GitHub Stars](https://img.shields.io/github/stars/Arjun9630/CloudStorageSystem?style=social)](https://github.com/Arjun9630/CloudStorageSystem)
-
 </div>

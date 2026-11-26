@@ -4,16 +4,18 @@ import os
 import re
 import time
 import urllib.parse
+from datetime import datetime, timedelta
 from collections import defaultdict
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
+import database
 
 logger = logging.getLogger(__name__)
 
 VIOLATION_LIMIT = 5
-BAN_DURATION = 600  # 10 minutes
+BAN_DURATION = 600  # 10 minutes in seconds
 
 
 def _parse_bool_env(name: str, default: bool = False) -> bool:
@@ -52,7 +54,6 @@ TRUSTED_PROXY_IPS = _load_trusted_proxy_ips()
 def _extract_forwarded_ip(x_forwarded_for: str | None) -> str | None:
     if not x_forwarded_for:
         return None
-    # X-Forwarded-For can contain multiple values; left-most is original client.
     for candidate in [part.strip() for part in x_forwarded_for.split(",")]:
         if _is_valid_ip(candidate):
             return candidate
@@ -60,19 +61,76 @@ def _extract_forwarded_ip(x_forwarded_for: str | None) -> str | None:
 
 
 class IPViolationState:
+    """Hybrid in-memory cache + PostgreSQL-persisted IP ban manager."""
     def __init__(self):
         self.violations = defaultdict(int)
-        self.banned_ips = {}
+        self.cached_bans = {}  # ip -> banned_until (timestamp float)
+        self.last_cache_sync = 0.0
+
+    def is_banned(self, ip: str) -> bool:
+        now = time.time()
+        # 1. Fast in-memory check
+        if ip in self.cached_bans:
+            if now < self.cached_bans[ip]:
+                return True
+            else:
+                del self.cached_bans[ip]
+
+        # 2. Check DB if not recently synced or not in cache
+        try:
+            with database.get_db_cursor() as cur:
+                cur.execute(
+                    "SELECT banned_until FROM ip_bans WHERE ip = %s AND banned_until > CURRENT_TIMESTAMP",
+                    (ip,)
+                )
+                row = cur.fetchone()
+                if row and row["banned_until"]:
+                    ban_epoch = row["banned_until"].timestamp()
+                    self.cached_bans[ip] = ban_epoch
+                    return True
+        except Exception as e:
+            logger.debug(f"DB ban check failed (fallback to memory): {e}")
+
+        return False
+
+    def record_violation(self, ip: str):
+        now = time.time()
+        self.violations[ip] += 1
+        count = self.violations[ip]
+
+        if count >= VIOLATION_LIMIT:
+            banned_until_epoch = now + BAN_DURATION
+            self.cached_bans[ip] = banned_until_epoch
+            banned_until_dt = datetime.utcnow() + timedelta(seconds=BAN_DURATION)
+
+            logger.warning(
+                "IP BANNED: %s has been banned until %s after %s violations.",
+                ip, banned_until_dt, count
+            )
+
+            # Persist to PostgreSQL
+            try:
+                with database.get_db_cursor(commit=True) as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO ip_bans (ip, violations_count, banned_until, last_violation)
+                        VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
+                        ON CONFLICT (ip) DO UPDATE SET
+                            violations_count = ip_bans.violations_count + 1,
+                            banned_until = EXCLUDED.banned_until,
+                            last_violation = CURRENT_TIMESTAMP
+                        """,
+                        (ip, count, banned_until_dt)
+                    )
+            except Exception as e:
+                logger.error(f"Failed to persist IP ban to DB: {e}")
 
 
 ip_violation_state = IPViolationState()
 
 
-def get_client_ip(request: Request):
-    """
-    Returns client IP with proxy safety.
-    Uses X-Forwarded-For only when immediate client is trusted.
-    """
+def get_client_ip(request: Request) -> str:
+    """Returns client IP with proxy safety (validates X-Forwarded-For against trusted proxies)."""
     remote_ip = request.client.host if request.client else "unknown"
     if not _is_valid_ip(remote_ip):
         return "unknown"
@@ -105,7 +163,6 @@ def _build_csp_sources() -> dict[str, str]:
     return {
         "default-src": "'self'",
         "script-src": "'self'",
-        # Needed because the app uses inline style attributes in React components.
         "style-src": "'self' 'unsafe-inline'",
         "img-src": " ".join(img_src),
         "font-src": "'self' data:",
@@ -146,18 +203,16 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 class SuspiciousQueryMiddleware(BaseHTTPMiddleware):
     def __init__(self, app):
         super().__init__(app)
-        # Pre-compile regex attack patterns to optimize middleware performance
         self.suspicious_patterns = [
-            re.compile(r"(?i)<\s*script\b[^>]*>"),  # XSS script tags
-            re.compile(r"(?i)\bunion\s+(?:all\s+)?select\b"),  # SQLi UNION base
-            re.compile(r"(?i)\bselect\b.*\bfrom\b"),  # SQLi SELECT...FROM payload
-            re.compile(r"(?i)\bor\s+1\s*=\s*1\b"),  # SQLi common OR bypass
-            re.compile(r"\.\./"),  # Path Traversal
-            re.compile(r"(?i)base64\s*,"),  # Encoded payloads
+            re.compile(r"(?i)<\s*script\b[^>]*>"),
+            re.compile(r"(?i)\bunion\s+(?:all\s+)?select\b"),
+            re.compile(r"(?i)\bselect\b.*\bfrom\b"),
+            re.compile(r"(?i)\bor\s+1\s*=\s*1\b"),
+            re.compile(r"\.\./"),
+            re.compile(r"(?i)base64\s*,"),
         ]
 
     async def dispatch(self, request: Request, call_next):
-        # Target the entire unquoted path and query for analysis
         path = urllib.parse.unquote(request.url.path)
         query = urllib.parse.unquote(request.url.query)
         target_string = path + "?" + query
@@ -182,37 +237,19 @@ class SuspiciousQueryMiddleware(BaseHTTPMiddleware):
 class IPBanMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         client_ip = get_client_ip(request)
-        current_time = time.time()
 
-        # Block requests early if the IP is currently banned
-        if client_ip in ip_violation_state.banned_ips:
-            if current_time < ip_violation_state.banned_ips[client_ip]:
-                logger.warning(
-                    "Request attempted by banned IP: %s | URL: %s",
-                    client_ip,
-                    request.url,
-                )
-                return JSONResponse(
-                    content={"detail": "IP is temporarily banned due to policy violations."},
-                    status_code=403,
-                )
-
-            del ip_violation_state.banned_ips[client_ip]
-            ip_violation_state.violations[client_ip] = 0
+        # 1. Early rejection if IP is banned (via persistent cache or DB)
+        if ip_violation_state.is_banned(client_ip):
+            logger.warning("Blocked request from banned IP: %s | URL: %s", client_ip, request.url)
+            return JSONResponse(
+                content={"detail": "IP is temporarily banned due to repeated security policy violations."},
+                status_code=403,
+            )
 
         response = await call_next(request)
 
-        # Track only malicious behavior (403 forbidden patterns and 429 abuse/rate-limit)
+        # 2. Record violation for security breaches (403 forbidden attack patterns, 429 rate limit exceeded)
         if response.status_code in [403, 429]:
-            ip_violation_state.violations[client_ip] += 1
-
-            if ip_violation_state.violations[client_ip] == VIOLATION_LIMIT:
-                ip_violation_state.banned_ips[client_ip] = current_time + BAN_DURATION
-                logger.warning(
-                    "IP BANNED: %s has been banned for %s seconds after %s malicious violations.",
-                    client_ip,
-                    BAN_DURATION,
-                    VIOLATION_LIMIT,
-                )
+            ip_violation_state.record_violation(client_ip)
 
         return response

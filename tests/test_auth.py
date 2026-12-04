@@ -69,3 +69,62 @@ def test_password_reset_token():
     # Regular access token must not be accepted as password reset token
     fake_token = auth.create_access_token({"sub": email})
     assert auth.decode_reset_token(fake_token) is None
+
+    # Password reset token must not be accepted as access token
+    assert auth.decode_access_token(token) is None
+
+
+def test_create_refresh_token_returns_token_and_session_id():
+    raw_token, session_id = auth.create_refresh_token("user-uuid-1234")
+    assert isinstance(raw_token, str) and len(raw_token) > 30
+    assert isinstance(session_id, str) and len(session_id) > 10
+
+
+def test_get_current_user_requires_active_session(monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+    from starlette.requests import Request
+    from contextlib import contextmanager
+    import database
+    import main
+
+    def make_request(cookie_token=None):
+        headers = []
+        if cookie_token:
+            headers.append((b"cookie", f"access_token={cookie_token}".encode()))
+        return Request({"type": "http", "method": "GET", "path": "/api/auth/me", "headers": headers})
+
+    # 1. Access token missing 'sid' must be rejected with 401
+    token_no_sid = auth.create_access_token({"sub": "u1", "email": "a@b.com"})
+    with pytest.raises(HTTPException) as exc:
+        main.get_current_user(make_request(token_no_sid))
+    assert exc.value.status_code == 401
+
+    # 2. Valid token with 'sid', but DB shows session revoked/missing -> 401
+    token_with_sid = auth.create_access_token({"sub": "u1", "email": "a@b.com", "sid": "sess-1"})
+    with pytest.raises(HTTPException) as exc:
+        main.get_current_user(make_request(token_with_sid))
+    assert exc.value.status_code == 401
+
+    # 3. Valid token with 'sid' and active session in DB -> returns user
+    @contextmanager
+    def active_session_cursor(commit=False, dict_cursor=True):
+        class FakeCursor:
+            def execute(self, sql, params=None):
+                pass
+            def fetchone(self):
+                return {
+                    "id": "u1",
+                    "name": "Test User",
+                    "email": "a@b.com",
+                    "total_storage_used": 0,
+                    "storage_quota_bytes": 1024,
+                    "is_admin": False,
+                }
+        yield FakeCursor()
+
+    monkeypatch.setattr(database, "get_db_cursor", active_session_cursor)
+    user = main.get_current_user(make_request(token_with_sid))
+    assert user["id"] == "u1"
+    assert user["email"] == "a@b.com"
+

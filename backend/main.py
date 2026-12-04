@@ -68,7 +68,7 @@ def set_auth_cookies(response: Response, access_token: str, refresh_token: str):
         max_age=15 * 60,
         path="/"
     )
-    # 7-day refresh token cookie
+    # 7-day refresh token cookie (strictly scoped to /api/auth endpoints)
     response.set_cookie(
         key="refresh_token",
         value=refresh_token,
@@ -76,11 +76,12 @@ def set_auth_cookies(response: Response, access_token: str, refresh_token: str):
         secure=is_prod,
         samesite="lax",
         max_age=7 * 24 * 60 * 60,
-        path="/"
+        path="/api/auth"
     )
 
 def clear_auth_cookies(response: Response):
     response.delete_cookie("access_token", path="/")
+    response.delete_cookie("refresh_token", path="/api/auth")
     response.delete_cookie("refresh_token", path="/")
 
 # --- Models ---
@@ -106,31 +107,39 @@ class RefreshTokenRequest(BaseModel):
 # --- Dependencies ---
 def get_current_user(request: Request, authorization: Optional[str] = Header(None)) -> dict:
     """
-    Extracts and verifies JWT token from Authorization header OR httpOnly access_token cookie.
-    Provides dual-support for both modern SPA cookie auth and standard Bearer tokens.
+    Extracts and verifies JWT access token from httpOnly cookie OR Authorization header,
+    AND validates that the linked refresh session (sid) is still active (not revoked/expired).
     """
     token = None
-    if authorization and authorization.startswith("Bearer "):
-        token = authorization.split(" ")[1]
-    elif request.cookies.get("access_token"):
+    if request.cookies.get("access_token"):
         token = request.cookies.get("access_token")
+    elif authorization and authorization.startswith("Bearer "):
+        token = authorization.split(" ")[1]
 
     if not token:
         raise HTTPException(status_code=401, detail="Authentication credentials required")
 
     payload = auth.decode_access_token(token)
-    if not payload or "sub" not in payload:
+    if not payload or "sub" not in payload or "sid" not in payload:
         raise HTTPException(status_code=401, detail="Invalid or expired access token")
 
     with database.get_db_cursor() as cur:
         cur.execute(
-            "SELECT id, name, email, total_storage_used, storage_quota_bytes, is_admin FROM users WHERE id = %s",
-            (payload["sub"],)
+            """
+            SELECT u.id, u.name, u.email, u.total_storage_used, u.storage_quota_bytes, u.is_admin
+            FROM users u
+            JOIN refresh_tokens rt ON rt.user_id = u.id
+            WHERE u.id = %s
+              AND rt.id = %s
+              AND rt.revoked_at IS NULL
+              AND rt.expires_at > CURRENT_TIMESTAMP
+            """,
+            (payload["sub"], payload["sid"])
         )
         user = cur.fetchone()
 
     if not user:
-        raise HTTPException(status_code=401, detail="User not found")
+        raise HTTPException(status_code=401, detail="Session expired or revoked")
 
     user_dict = dict(user)
     if not user_dict.get("storage_quota_bytes"):
@@ -138,6 +147,30 @@ def get_current_user(request: Request, authorization: Optional[str] = Header(Non
     return user_dict
 
 # --- Auth Routes ---
+@app.get("/api/auth/me")
+def get_me(current_user: dict = Depends(get_current_user)):
+    """Returns the currently authenticated user profile from the active httpOnly session."""
+    return {
+        "user": {
+            "id": current_user["id"],
+            "name": current_user["name"],
+            "email": current_user["email"],
+            "isAdmin": current_user["is_admin"],
+            "storageQuota": current_user["storage_quota_bytes"]
+        }
+    }
+
+def _issue_session_cookies(request: Request, response: Response, user_id: str, email: str):
+    """Revoke any existing refresh cookie on this browser before issuing a new session."""
+    existing_refresh_token = request.cookies.get("refresh_token")
+    if existing_refresh_token:
+        auth.revoke_refresh_token(existing_refresh_token)
+
+    refresh_token, session_id = auth.create_refresh_token(user_id)
+    access_token = auth.create_access_token({"sub": user_id, "email": email, "sid": session_id})
+    set_auth_cookies(response, access_token, refresh_token)
+
+
 @app.post("/api/auth/signup")
 @limiter.limit("10/minute")
 def signup(request: Request, response: Response, data: UserSignup):
@@ -159,15 +192,9 @@ def signup(request: Request, response: Response, data: UserSignup):
             (user_id, data.name, data.email, hashed_password, DEFAULT_STORAGE_QUOTA_BYTES)
         )
 
-    # Issue Short-lived Access Token & Rotating Refresh Token
-    access_token = auth.create_access_token({"sub": user_id, "email": data.email})
-    refresh_token = auth.create_refresh_token(user_id)
-
-    set_auth_cookies(response, access_token, refresh_token)
+    _issue_session_cookies(request, response, user_id, data.email)
 
     return {
-        "token": access_token,
-        "refreshToken": refresh_token,
         "user": {
             "id": user_id,
             "name": data.name,
@@ -191,15 +218,10 @@ def login(request: Request, response: Response, data: UserLogin):
         raise HTTPException(status_code=401, detail="Invalid email or password")
 
     user_id = user["id"]
-    access_token = auth.create_access_token({"sub": user_id, "email": user["email"]})
-    refresh_token = auth.create_refresh_token(user_id)
-
-    set_auth_cookies(response, access_token, refresh_token)
+    _issue_session_cookies(request, response, user_id, user["email"])
 
     user_quota = user["storage_quota_bytes"] or DEFAULT_STORAGE_QUOTA_BYTES
     return {
-        "token": access_token,
-        "refreshToken": refresh_token,
         "user": {
             "id": user_id,
             "name": user["name"],
@@ -213,13 +235,14 @@ def login(request: Request, response: Response, data: UserLogin):
 def refresh_token_endpoint(request: Request, response: Response, data: Optional[RefreshTokenRequest] = None):
     """
     Refreshes access token and rotates the refresh token.
-    Accepts token from httpOnly cookie or JSON payload.
+    Accepts token from httpOnly cookie or optional JSON payload.
     """
     raw_token = request.cookies.get("refresh_token")
     if not raw_token and data and data.refreshToken:
         raw_token = data.refreshToken
 
     if not raw_token:
+        clear_auth_cookies(response)
         raise HTTPException(status_code=401, detail="Refresh token required")
 
     result = auth.rotate_refresh_token(raw_token)
@@ -229,8 +252,6 @@ def refresh_token_endpoint(request: Request, response: Response, data: Optional[
 
     set_auth_cookies(response, result["accessToken"], result["refreshToken"])
     return {
-        "token": result["accessToken"],
-        "refreshToken": result["refreshToken"],
         "user": result["user"]
     }
 
@@ -272,7 +293,13 @@ async def reset_password(request: Request, data: ResetPasswordRequest):
 
     hashed_password = auth.get_password_hash(data.new_password)
     with database.get_db_cursor(commit=True) as cur:
-        cur.execute("UPDATE users SET password_hash = %s WHERE email = %s", (hashed_password, email))
+        cur.execute("UPDATE users SET password_hash = %s WHERE email = %s RETURNING id", (hashed_password, email))
+        updated = cur.fetchone()
+        if updated:
+            cur.execute(
+                "UPDATE refresh_tokens SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = %s AND revoked_at IS NULL",
+                (updated["id"],)
+            )
 
     return {"status": "success", "message": "Password updated successfully"}
 

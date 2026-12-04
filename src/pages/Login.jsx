@@ -1,26 +1,33 @@
 import { useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
-import { Cloud, Mail, Lock, Eye, EyeOff, Shield } from 'lucide-react';
+import { Cloud, Mail, Lock, Eye, EyeOff, Shield, AlertCircle } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import DitherBackground from '../components/DitherBackground';
+
 export function Login() {
     const [searchParams] = useSearchParams();
     const isAdminLogin = searchParams.get('admin') === 'true';
+    const logoutReason = searchParams.get('reason');
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
     const [showPassword, setShowPassword] = useState(false);
-    const [rememberMe, setRememberMe] = useState(false);
     const [isLoading, setIsLoading] = useState(false);
     const [error, setError] = useState('');
     const { login } = useAuth();
     const navigate = useNavigate();
+
+    const reasonMessage = logoutReason === 'inactivity'
+        ? 'Due to inactivity and security reasons, you have been logged out.'
+        : logoutReason === 'expired'
+            ? 'Your session has expired or been revoked. Please sign in again.'
+            : '';
+
     const handleSubmit = async (e) => {
         e.preventDefault();
         setError('');
         setIsLoading(true);
         try {
-            await login(email, password, rememberMe);
-            // If logging in through admin portal, go to admin, else home
+            await login(email, password);
             navigate(isAdminLogin ? '/admin' : '/');
         }
         catch (err) {
@@ -30,6 +37,7 @@ export function Login() {
             setIsLoading(false);
         }
     };
+
     return (<div className="relative min-h-screen flex items-center justify-center p-4 overflow-hidden">
       {/* Background layer */}
       <div className="absolute inset-0 z-0 bg-black">
@@ -51,6 +59,11 @@ export function Login() {
 
         <div className={`bg-white/10 backdrop-blur-xl border ${isAdminLogin ? 'border-indigo-500/30' : 'border-white/20'} rounded-2xl shadow-[0_8px_32px_0_rgba(0,0,0,0.3)] p-8`}>
           <form onSubmit={handleSubmit} className="space-y-6">
+            {reasonMessage && !error && (<div className="flex items-start gap-2.5 bg-amber-500/20 border border-amber-400/50 text-amber-100 px-4 py-3 rounded-lg text-sm">
+                <AlertCircle className="w-4 h-4 mt-0.5 shrink-0 text-amber-300"/>
+                <span>{reasonMessage}</span>
+              </div>)}
+
             {error && (<div className="bg-red-500/20 border border-red-500/50 text-red-100 px-4 py-3 rounded-lg text-sm">
                 {error}
               </div>)}
@@ -78,12 +91,8 @@ export function Login() {
               </div>
             </div>
 
-            <div className="flex items-center justify-between text-sm">
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input type="checkbox" checked={rememberMe} onChange={(e) => setRememberMe(e.target.checked)} className="rounded border-white/30 bg-white/10 text-blue-500 focus:ring-blue-400"/>
-                <span className="text-gray-200">Remember me</span>
-              </label>
-              <Link to="/forgot-password" size="sm" className="text-blue-400 hover:text-blue-300 transition-colors drop-shadow-sm font-medium">
+            <div className="flex items-center justify-end text-sm">
+              <Link to="/forgot-password" className="text-blue-400 hover:text-blue-300 transition-colors drop-shadow-sm font-medium">
                 Forgot password?
               </Link>
             </div>

@@ -2,49 +2,104 @@ const API_BASE_URL = import.meta.env.DEV
     ? (import.meta.env.VITE_API_URL || 'http://localhost:8000/api')
     : '/api';
 
-/** Helper to get Auth Header if token exists (supports both Bearer header and httpOnly cookies) */
-function getAuthHeader() {
-    const token = localStorage.getItem('cloudStorage_token') || sessionStorage.getItem('cloudStorage_token');
-    if (!token)
-        return {};
-    return { 'Authorization': `Bearer ${token}` };
-}
+const LAST_REFRESH_KEY = 'cloudStorage_lastRefresh';
 
 /**
- * Enhanced fetch wrapper with:
- * 1. credentials: 'include' for HttpOnly cookies
- * 2. Automatic transparent refresh token retry on 401 Unauthorized
+ * Enhanced fetch wrapper using HttpOnly cookies exclusively:
+ * 1. credentials: 'include' sends HttpOnly access & refresh cookies automatically across tabs
+ * 2. Multi-tab safe refresh lock (navigator.locks) prevents parallel refresh-token collisions
+ * 3. Transparently retries the original request on 401 after refreshing
  */
 let isRefreshing = false;
 let failedQueue = [];
 
-const processQueue = (error, token = null) => {
+const processQueue = (error) => {
     failedQueue.forEach(prom => {
         if (error) {
             prom.reject(error);
         } else {
-            prom.resolve(token);
+            prom.resolve();
         }
     });
     failedQueue = [];
 };
 
-export async function secureFetch(url, options = {}, isRetry = false) {
-    const defaultHeaders = {
-        ...getAuthHeader(),
-        ...(options.headers || {})
-    };
+async function runWithRefreshLock(task) {
+    if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+        return navigator.locks.request('cloudstore_auth_refresh', task);
+    }
+    return task();
+}
 
+export async function refreshSessionAPI() {
+    return runWithRefreshLock(async () => {
+        const response = await fetch(`${API_BASE_URL}/auth/refresh`, {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({})
+        });
+        if (!response.ok) {
+            const data = await response.json().catch(() => ({}));
+            throw new Error(data.detail || 'Session refresh failed');
+        }
+        try {
+            localStorage.setItem(LAST_REFRESH_KEY, String(Date.now()));
+        } catch {
+            // Ignore storage quota issues
+        }
+        return await response.json();
+    });
+}
+
+async function performSingleRefresh(hadSessionHint) {
+    return runWithRefreshLock(async () => {
+        // If another tab refreshed the HttpOnly cookie within the last 4 seconds, reuse it
+        const lastRefresh = Number(localStorage.getItem(LAST_REFRESH_KEY) || '0');
+        if (Date.now() - lastRefresh < 4000) {
+            return true;
+        }
+
+        const refreshRes = await fetch(`${API_BASE_URL}/auth/refresh`, {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({})
+        });
+
+        if (refreshRes.ok) {
+            localStorage.setItem(LAST_REFRESH_KEY, String(Date.now()));
+            return true;
+        }
+
+        localStorage.removeItem('cloudStorage_user');
+        if (hadSessionHint) {
+            window.dispatchEvent(new CustomEvent('auth:session-expired', { detail: { reason: 'expired' } }));
+        }
+        return false;
+    });
+}
+
+export async function secureFetch(url, options = {}, isRetry = false) {
     const config = {
         ...options,
-        credentials: 'include', // Sends HttpOnly access & refresh cookies
-        headers: defaultHeaders
+        credentials: 'include',
+        headers: {
+            ...(options.headers || {})
+        }
     };
+
+    if (!url.includes('/auth/')) {
+        window.dispatchEvent(new Event('auth:activity'));
+    }
 
     const response = await fetch(url, config);
 
     // If 401 Unauthorized and not already retrying, attempt transparent token refresh
-    if (response.status === 401 && !isRetry && !url.includes('/auth/login') && !url.includes('/auth/refresh') && !url.includes('/auth/signup')) {
+    const isAuthMutation = url.includes('/auth/login') || url.includes('/auth/refresh') || url.includes('/auth/signup') || url.includes('/auth/logout');
+    if (response.status === 401 && !isRetry && !isAuthMutation) {
+        const hadSessionHint = Boolean(localStorage.getItem('cloudStorage_user')) || !url.includes('/auth/me');
+
         if (isRefreshing) {
             return new Promise((resolve, reject) => {
                 failedQueue.push({ resolve, reject });
@@ -53,37 +108,12 @@ export async function secureFetch(url, options = {}, isRetry = false) {
 
         isRefreshing = true;
         try {
-            const refreshToken = localStorage.getItem('cloudStorage_refreshToken') || sessionStorage.getItem('cloudStorage_refreshToken');
-            const refreshRes = await fetch(`${API_BASE_URL}/auth/refresh`, {
-                method: 'POST',
-                credentials: 'include',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ refreshToken })
-            });
-
-            if (refreshRes.ok) {
-                const data = await refreshRes.json();
-                if (data.token) {
-                    if (localStorage.getItem('cloudStorage_token')) {
-                        localStorage.setItem('cloudStorage_token', data.token);
-                        if (data.refreshToken) localStorage.setItem('cloudStorage_refreshToken', data.refreshToken);
-                    } else {
-                        sessionStorage.setItem('cloudStorage_token', data.token);
-                        if (data.refreshToken) sessionStorage.setItem('cloudStorage_refreshToken', data.refreshToken);
-                    }
-                }
-                processQueue(null, data.token);
+            const refreshed = await performSingleRefresh(hadSessionHint);
+            if (refreshed) {
+                processQueue(null);
                 return secureFetch(url, options, true);
-            } else {
-                processQueue(new Error('Session expired'));
-                // Session expired, clear tokens
-                localStorage.removeItem('cloudStorage_token');
-                localStorage.removeItem('cloudStorage_refreshToken');
-                localStorage.removeItem('cloudStorage_user');
-                sessionStorage.removeItem('cloudStorage_token');
-                sessionStorage.removeItem('cloudStorage_refreshToken');
-                sessionStorage.removeItem('cloudStorage_user');
             }
+            processQueue(new Error('Session expired'));
         } catch (err) {
             processQueue(err);
         } finally {
@@ -92,6 +122,19 @@ export async function secureFetch(url, options = {}, isRetry = false) {
     }
 
     return response;
+}
+
+/**
+ * Fetches current authenticated user via HttpOnly cookie session.
+ */
+export async function getMeAPI() {
+    const response = await secureFetch(`${API_BASE_URL}/auth/me`, {
+        method: 'GET'
+    });
+    if (!response.ok) {
+        return null;
+    }
+    return await response.json();
 }
 
 /**
@@ -298,12 +341,11 @@ export async function signupAPI(name, email, password) {
 
 export async function logoutAPI() {
     try {
-        const refreshToken = localStorage.getItem('cloudStorage_refreshToken') || sessionStorage.getItem('cloudStorage_refreshToken');
         await fetch(`${API_BASE_URL}/auth/logout`, {
             method: 'POST',
             credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ refreshToken })
+            body: JSON.stringify({})
         });
     } catch (e) {
         console.error('Logout error:', e);

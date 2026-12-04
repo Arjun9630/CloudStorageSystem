@@ -23,7 +23,7 @@ export function Sidebar() {
           <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-blue-500 to-indigo-500 shadow-[0_0_15px_rgba(59,130,246,0.5)] flex items-center justify-center text-white border border-white/20">
             <Cloud className="w-6 h-6"/>
           </div>
-          <span className="text-xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-white to-gray-300 drop-shadow-md">
+          <span className="text-xl font-bold text-white tracking-tight drop-shadow-[0_0_12px_rgba(255,255,255,0.25)]">
             CloudStore
           </span>
         </motion.div>
